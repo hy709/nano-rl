@@ -19,40 +19,63 @@ def chance_accuracy(task: Addition) -> float:
     return float((answers == mode).float().mean())
 
 
+def jobs(args: argparse.Namespace) -> list[tuple[str, str]]:
+    """Pairs of (advantage, loss). SNIS builds its own baseline, so it runs once."""
+    pairs = [
+        (method, loss_name)
+        for method in args.methods
+        for loss_name in args.losses
+        if loss_name != "snis"
+    ]
+    if "snis" in args.losses:
+        pairs.append(("snis", "snis"))
+    return pairs
+
+
 def sweep(args: argparse.Namespace) -> dict:
     task = Addition()
     runs = []
     seeds = list(range(args.seeds))
+    pairs = jobs(args)
+    panels = []
+    for method, loss_name in pairs:
+        panel = loss_name if len(args.losses) > 1 else method
+        if panel not in panels:
+            panels.append(panel)
     for seed in seeds:
-        for method in args.methods:
+        for method, loss_name in pairs:
+            panel = loss_name if len(args.losses) > 1 else method
             for lag in args.lags:
-                for loss_name in args.losses:
-                    result = run(
-                        method,
-                        lag,
-                        args.steps,
-                        seed,
-                        batch=args.batch,
-                        group=args.group,
-                        lr=args.lr,
-                        eps=args.eps,
-                        loss=loss_name,
-                        task=task,
-                    )
-                    result["panel"] = loss_name if len(args.losses) > 1 else method
-                    tail = result["train_accuracy"][-10:]
-                    held = result["accuracy"][-10:]
-                    print(
-                        f"{method:7} {loss_name:5} lag={lag} seed={seed}  "
-                        f"train={sum(tail)/len(tail):.3f}  "
-                        f"held={sum(held)/len(held):.3f}  "
-                        f"kl={sum(result['kl'])/len(result['kl']):.4f}  "
-                        f"clip={sum(result['clip_frac'])/len(result['clip_frac']):.3f}  "
-                        f"ms={1000*sum(result['step_seconds'])/len(result['step_seconds']):.1f}",
-                        flush=True,
-                    )
-                    result.pop("loaded_version")
-                    runs.append(result)
+                result = run(
+                    method,
+                    lag,
+                    args.steps,
+                    seed,
+                    batch=args.batch,
+                    group=args.group,
+                    lr=args.lr,
+                    eps=args.eps,
+                    loss=loss_name,
+                    task=task,
+                )
+                result["panel"] = panel
+                tail = result["train_accuracy"][-10:]
+                held = result["accuracy"][-10:]
+                align = result["j_align"]
+                negative = sum(value < -1e-8 for value in align)
+                print(
+                    f"{method:7} {loss_name:5} lag={lag} seed={seed}  "
+                    f"train={sum(tail)/len(tail):.3f}  "
+                    f"held={sum(held)/len(held):.3f}  "
+                    f"kl={sum(result['kl'])/len(result['kl']):.4f}  "
+                    f"clip={sum(result['clip_frac'])/len(result['clip_frac']):.3f}  "
+                    f"align={sum(align)/len(align):.4f}  "
+                    f"neg={negative}/{len(align)}  "
+                    f"ms={1000*sum(result['step_seconds'])/len(result['step_seconds']):.1f}",
+                    flush=True,
+                )
+                result.pop("loaded_version")
+                runs.append(result)
     return {
         "config": {
             "steps": args.steps,
@@ -61,9 +84,9 @@ def sweep(args: argparse.Namespace) -> dict:
             "group": args.group,
             "lr": args.lr,
             "eps": args.eps,
-            "methods": list(args.methods),
-            "losses": list(args.losses),
-            "panels": list(args.losses) if len(args.losses) > 1 else list(args.methods),
+            "methods": list(dict.fromkeys(method for method, _loss in pairs)),
+            "losses": list(dict.fromkeys(loss_name for _method, loss_name in pairs)),
+            "panels": panels,
             "lags": list(args.lags),
             "task": "units digit of a+b, exact match, 100 prompts, 20 held out",
         },

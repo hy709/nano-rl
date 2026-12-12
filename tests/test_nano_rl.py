@@ -8,7 +8,7 @@ import math
 
 from nano_rl.advantage import drgrpo, grpo, rloo
 from nano_rl.loop import clipped_surrogate, run, stale_index
-from nano_rl.loss import cispo_loss, dapo_loss, gspo_loss, sapo_loss
+from nano_rl.loss import cispo_loss, dapo_loss, group_snis, gspo_loss, sapo_loss, snis_loss, snis_objective
 from nano_rl.task import Addition
 
 
@@ -87,6 +87,83 @@ def test_sapo_gate_at_ratio_one_is_two_over_tau():
     loss, ratio = sapo_loss(logp, logp, torch.tensor([1.0]), eps=0.2)
     assert torch.allclose(ratio, torch.ones_like(ratio))
     assert torch.allclose(loss, torch.tensor(-2.0))
+
+
+def test_snis_gradient_is_unchanged_by_a_constant_reward_shift():
+    actor = torch.tensor([[0.2, -0.4, 0.1]], requires_grad=True)
+    behavior = torch.tensor([[0.0, -1.0, 0.3]])
+    reward = torch.tensor([[0.0, 1.0, 0.0]])
+    loss, _ = snis_loss(actor, behavior, reward, eps=0.2)
+    shifted, _ = snis_loss(actor, behavior, reward + 4.0, eps=0.2)
+    grad = torch.autograd.grad(loss, actor, retain_graph=True)[0]
+    shifted_grad = torch.autograd.grad(shifted, actor)[0]
+    assert torch.allclose(grad, shifted_grad)
+
+
+def test_tied_rewards_only_pull_ratios_toward_one():
+    reward = torch.zeros(1, 4)
+    behavior = torch.zeros_like(reward)
+    actor = torch.tensor([[0.5, -0.25, 0.0, 1.0]], requires_grad=True)
+    objective, _ = snis_objective(actor, behavior, reward)
+    grad = torch.autograd.grad(objective, actor)[0]
+    assert torch.allclose(grad, -(actor - behavior) / actor.numel())
+
+
+def test_snis_matches_grpo_when_the_ratio_is_one():
+    reward = torch.tensor([[1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]])
+    logp = torch.zeros_like(reward)
+    actor = logp.clone().requires_grad_(True)
+    other = logp.clone().requires_grad_(True)
+    locked, _ = snis_loss(actor, torch.zeros_like(reward), reward, eps=0.2)
+    clipped, _ = clipped_surrogate(other, torch.zeros_like(reward), grpo(reward), eps=0.2)
+    locked_grad = torch.autograd.grad(locked, actor)[0]
+    clipped_grad = torch.autograd.grad(clipped, other)[0]
+    assert torch.allclose(locked_grad, clipped_grad, atol=1e-6)
+
+
+def test_clip_step_decreases_snis_on_the_split_group():
+    """r = (0, 0.25, 1), ρ = (1, 8, 0.1). The clip is not an ascent of Ĵ."""
+    reward = torch.tensor([[0.0, 0.25, 1.0]])
+    actor = torch.tensor([[1.0, 8.0, 0.1]]).log().requires_grad_(True)
+    behavior = torch.zeros_like(reward)
+    clipped, _ = clipped_surrogate(actor, behavior, grpo(reward), eps=0.2)
+    step = -torch.autograd.grad(clipped, actor, retain_graph=True)[0]
+    estimate, _ = group_snis(actor, behavior, reward)
+    reward_grad = torch.autograd.grad(estimate.sum(), actor)[0]
+    assert float((reward_grad * step).sum()) < 0
+    before = float(estimate.detach())
+    after, _ = group_snis((actor.detach() + 1e-3 * step).detach(), behavior, reward)
+    assert float(after) < before
+
+
+def test_clip_can_decrease_the_penalized_objective():
+    """A stale group where the symmetric clip is not an ascent of M."""
+    reward = torch.tensor([[0.5666, 0.2269, 0.6664]])
+    actor = torch.tensor([[0.0988, -1.5723, 0.4734]], requires_grad=True)
+    behavior = torch.zeros_like(reward)
+    clipped, _ = clipped_surrogate(actor, behavior, grpo(reward), eps=0.2)
+    step = -torch.autograd.grad(clipped, actor, retain_graph=True)[0]
+    objective, _ = snis_objective(actor, behavior, reward)
+    objective_grad = torch.autograd.grad(objective, actor)[0]
+    assert float((objective_grad * step).sum()) < 0
+
+
+def test_snis_step_increases_the_same_group_reward():
+    reward = torch.tensor([[0.0, 0.25, 1.0]])
+    actor = torch.tensor([[1.0, 8.0, 0.1]]).log().requires_grad_(True)
+    behavior = torch.zeros_like(reward)
+    estimate, _ = group_snis(actor, behavior, reward)
+    step = torch.autograd.grad(estimate.sum(), actor)[0]
+    assert float(step.pow(2).sum()) > 0
+    before = float(estimate.detach())
+    after, _ = group_snis(actor.detach() + 1e-3 * step, behavior, reward)
+    assert float(after) > before
+
+
+def test_snis_training_alignment_stays_nonnegative():
+    result = run("snis", 1, steps=3, seed=0, batch=4, group=4, d_model=32, n_layer=1, loss="snis")
+    assert result["method"] == "snis"
+    assert all(value >= -1e-6 for value in result["j_align"])
 
 
 def test_dapo_upper_clip_is_wider_than_the_symmetric_clip():
