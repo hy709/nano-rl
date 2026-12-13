@@ -61,6 +61,36 @@ Same budget as the first figure, advantage fixed to GRPO. Mean of the last 10 st
 
 Lag 0 makes the ratio 1, so the hard clips agree and only SAPO's gate is different. Once the sampler is stale, CISPO keeps a gradient on ratios the clip would have dropped, and that update hurts. SAPO's soft gate does the same, more mildly. DAPO only widens the upper clip from 0.2 to 0.28; it is a small gain over the symmetric clip, and lag 1 is still the highest point (0.77). This panel is not the rest of DAPO. Dynamic sampling and overlong shaping need a long answer.
 
+## One objective, weight and baseline locked
+
+The clip multiplies a uniform group advantage by a truncated ratio. Those are two different measures. On a fixed group the actor's reweighted reward is one number,
+
+```
+ρ = π_actor / π_sampler
+Ĵ = (ρ · r) / (ρ · 1)
+```
+
+and its derivative in log π is `ω (r − Ĵ)` with `ω = ρ / (ρ · 1)`. The baseline is that same `ω`. Adding a constant to every reward in the group does not change the derivative. The training objective divides by the stopped standard deviation of `r − Ĵ`, then subtracts half the mean squared log-ratio:
+
+```
+M = mean(Ĵ / σ) − (1/2) mean((log ρ)^2)
+```
+
+`σ` is stopped, so on one group the reward term is a positive multiple of `∇Ĵ`. The penalty's derivative is `log ρ` itself, which is zero at ratio 1. There the whole gradient equals GRPO. The coefficient is not searched: under the same mean as the clipped surrogate, the derivative in each log-ratio is `(log ρ) / N`.
+
+The symmetric clip is not this gradient. Two groups make that concrete. With `r = (0, 0.25, 1)` and `ρ = (1, 8, 0.1)`, a clip step lowers `Ĵ`. With `r = (0.5666, 0.2269, 0.6664)` and log `ρ = (0.0988, −1.5723, 0.4734)`, a clip step has negative inner product with `∇M`.
+
+![GRPO clip against the self-normalized objective](runs/snis.png)
+
+Same budget, GRPO clip against this objective. Mean of the last 10 steps, three seeds:
+
+| | lag 0 | lag 1 | lag 4 |
+|---|---:|---:|---:|
+| GRPO clip | 0.637 | 0.754 | 0.717 |
+| SNIS | 0.595 | 0.816 | 0.889 |
+
+Lag 0 is the shared gradient, and the two curves stay together until finite differences split them. Once the sampler is stale, clip steps are not always ascents of `M`: 10 of 600 steps at lag 1, and 20 of 600 at lag 4. The SNIS step is an ascent on every step. Training exact match rises with the lag instead of peaking at lag 1. Held-out exact match at lag 4 is 0.400 for SNIS and 0.228 for the clip. The policy is still fitting prompts it samples.
+
 ## Run
 
 ```
@@ -72,4 +102,10 @@ That writes `runs/sweep.json` and `runs/sweep.png`. The second figure is:
 
 ```
 python -m nano_rl --methods grpo --losses clip cispo sapo dapo --out runs/losses.json
+```
+
+The self-normalized objective is:
+
+```
+python -m nano_rl --methods grpo --losses clip snis --out runs/snis.json
 ```

@@ -19,6 +19,7 @@ COLORS = {
     "cispo": "#C44900",
     "sapo": "#1F4E79",
     "dapo": "#6B4C9A",
+    "snis": "#0E7490",
 }
 TITLES = {
     "grpo": "GRPO",
@@ -28,6 +29,7 @@ TITLES = {
     "cispo": "CISPO",
     "sapo": "SAPO",
     "dapo": "DAPO clip",
+    "snis": "SNIS",
 }
 STYLES = {0: ("solid", 2.0), 1: ("dashed", 1.6), 4: ("dotted", 2.0)}
 

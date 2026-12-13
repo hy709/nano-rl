@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from nano_rl.advantage import METHODS
-from nano_rl.loss import LOSSES, clip_loss
+from nano_rl.loss import LOSSES, clip_loss, snis_objective
 from nano_rl.model import Policy
 from nano_rl.task import VOCAB, Addition, digit_log_softmax
 
@@ -34,6 +34,16 @@ def stale_index(n_saved: int, lag: int) -> int:
 
 def snapshot(model: nn.Module) -> dict[str, torch.Tensor]:
     return {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+
+
+def _flatten(grads: tuple[torch.Tensor | None, ...], params: list[torch.Tensor]) -> torch.Tensor:
+    parts = []
+    for param, grad in zip(params, grads):
+        if grad is None:
+            parts.append(param.detach().reshape(-1).new_zeros(param.numel()))
+        else:
+            parts.append(grad.reshape(-1))
+    return torch.cat(parts)
 
 
 def clipped_surrogate(
@@ -94,12 +104,13 @@ def run(
     task: Addition | None = None,
     device: str = "cpu",
 ) -> dict:
-    if method not in METHODS:
-        raise ValueError(f"unknown method {method}")
     if loss not in LOSSES:
         raise ValueError(f"unknown loss {loss}")
-    advantage_fn: Callable[[torch.Tensor], torch.Tensor] = METHODS[method]
+    if loss != "snis" and method not in METHODS:
+        raise ValueError(f"unknown method {method}")
+    advantage_fn: Callable[[torch.Tensor], torch.Tensor] | None = None if loss == "snis" else METHODS[method]
     loss_fn = LOSSES[loss]
+    reported_method = "snis" if loss == "snis" else method
     task = task or Addition()
     torch.manual_seed(seed)
     dev = torch.device(device)
@@ -121,6 +132,7 @@ def run(
     clip_frac: list[float] = []
     kl: list[float] = []
     loaded: list[int] = []
+    j_align: list[float] = []
 
     for _ in range(steps):
         started = time.perf_counter()
@@ -129,9 +141,22 @@ def run(
         prompts, answers = task.sample(batch, prompt_rng, dev)
         samples, behavior = sample_group(rollout, prompts, group, sample_rng)
         rewards = task.reward(answers, samples)
-        advantage = advantage_fn(rewards).detach()
         logp = actor_logp(actor, prompts, samples)
-        loss_value, ratio = loss_fn(logp, behavior, advantage, eps)
+        if loss == "snis":
+            loss_value, ratio = loss_fn(logp, behavior, rewards, eps)
+            # The applied step maximizes this same scalar, so the alignment
+            # below is the squared norm of its gradient.
+            objective = -loss_value
+        else:
+            assert advantage_fn is not None
+            advantage = advantage_fn(rewards).detach()
+            loss_value, ratio = loss_fn(logp, behavior, advantage, eps)
+            objective, _ = snis_objective(logp, behavior, rewards)
+        params = [param for param in actor.parameters() if param.requires_grad]
+        grad_objective = torch.autograd.grad(objective, params, retain_graph=True, allow_unused=True)
+        grad_loss = torch.autograd.grad(loss_value, params, retain_graph=True, allow_unused=True)
+        # Alignment of the ascent direction (−∇loss) with ∇ of the batch mean of Ĵ/σ.
+        align = float((_flatten(grad_objective, params) * -_flatten(grad_loss, params)).sum())
         opt.zero_grad(set_to_none=True)
         loss_value.backward()
         torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
@@ -149,9 +174,10 @@ def run(
         clip_frac.append(float(outside.float().mean()))
         kl.append(step_kl)
         loaded.append(version)
+        j_align.append(align)
 
     return {
-        "method": method,
+        "method": reported_method,
         "loss": loss,
         "lag": lag,
         "seed": seed,
@@ -161,5 +187,6 @@ def run(
         "step_seconds": step_seconds,
         "clip_frac": clip_frac,
         "kl": kl,
+        "j_align": j_align,
         "loaded_version": loaded,
     }
