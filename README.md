@@ -91,6 +91,63 @@ Same budget, GRPO clip against this objective. Mean of the last 10 steps, three 
 
 Lag 0 is the shared gradient, and the two curves stay together until finite differences split them. Once the sampler is stale, clip steps are not always ascents of `M`: 10 of 600 steps at lag 1, and 20 of 600 at lag 4. The SNIS step is an ascent on every step. Training exact match rises with the lag instead of peaking at lag 1. Held-out exact match at lag 4 is 0.400 for SNIS and 0.228 for the clip. The policy is still fitting prompts it samples.
 
+## Leave-one-out under a stale sampler
+
+The group reward of the actor on one prompt is `J(π) = E_π[r]`. The sampler draws `G ≥ 2` i.i.d. answers from `μ` and only those rewards are observed, with `ρ_i = π(a_i) / μ(a_i)`. A stale sampler is one more `μ`. The identities hold at every lag and every finite `G ≥ 2`.
+
+Self-normalized importance sampling on that group is biased at finite `G`:
+
+```
+Ĵ = (ρ · r) / (ρ · 1)
+```
+
+Binary reward, `π(correct) = 1/2`, `μ(correct) = 1/5`, `G = 2`. Then `J(π) = 1/2`. Enumerating the four pairs gives `E[Ĵ] = 37/125`.
+
+The leave-one-out importance-weighted estimator is unbiased for the same `J`. With `ρ̄_{−i}` the mean of the other ratios,
+
+```
+c_i = (1 + ρ_i − ρ̄_{−i}) / G
+T   = Σ_i c_i r_i
+```
+
+The coefficients sum to 1, so a constant shift of every reward shifts `T` by that constant. Differentiating in `u_k = log π(a_k)` gives off-policy RLOO:
+
+```
+∂T/∂u_k = ρ_k (r_k − b_{−k}) / G
+```
+
+`b_{−k}` is the mean of the other rewards, so the same shift leaves the score unchanged. At `ρ = 1` the gradient equals `−mean(ρ A)` for this repo's RLOO advantage `A_i = r_i − mean of the others`, exactly. That advantage is `G/(G−1)` times the centered reward, and the equality uses it as written. This is Kool et al. RLOO with an importance weight, not a new algorithm.
+
+The group self-normalized reward `Ĵ` already in `nano_rl/loss.py` is the nearest estimator that fails unbiasedness: on this binary instance its expectation is `37/125`.
+
+![GRPO clip, SNIS, and off-policy RLOO](runs/rloo.png)
+
+Same budget as the figure above. The third panel is that leave-one-out loss. Mean of the last 10 training steps, three seeds:
+
+| | lag 0 | lag 1 | lag 4 |
+|---|---:|---:|---:|
+| GRPO clip | 0.637 | 0.754 | 0.717 |
+| SNIS | 0.595 | 0.816 | 0.889 |
+| off-policy RLOO | 0.384 | 0.410 | 0.219 |
+
+Held-out exact match on the 20 unseen sums:
+
+| | lag 0 | lag 1 | lag 4 |
+|---|---:|---:|---:|
+| GRPO clip | 0.230 | 0.258 | 0.228 |
+| SNIS | 0.183 | 0.327 | 0.400 |
+| off-policy RLOO | 0.043 | 0.050 | 0.037 |
+
+Each step logs the mean absolute gap between `Ĵ` and `T` on that step's groups. Both estimate `J(π)`. At lag 0 the ratio is 1, both reduce to the group mean, and the gap is 0. Mean `|Ĵ − T|` over steps and seeds:
+
+| | lag 0 | lag 1 | lag 4 |
+|---|---:|---:|---:|
+| GRPO clip | 0 | 0.0018 | 0.0153 |
+| SNIS | 0 | 0.0011 | 0.0069 |
+| off-policy RLOO | 0 | 0.0013 | 0.0088 |
+
+At lag 0 the ratio is 1, so off-policy RLOO is this repo's RLOO advantage and the clip would have been inactive. Training exact match is 0.384. With a stale sampler it is 0.410 at lag 1 and 0.219 at lag 4. Held-out stays under 0.05. The absolute gap between `Ĵ` and `T` grows with the lag and, at `G = 16`, stays under 0.02. On this toy the unbiased update sits below the clip and below SNIS at every lag. The policy is still fitting prompts it samples. It has not become a general adder.
+
 ## Run
 
 ```
@@ -108,4 +165,10 @@ The self-normalized objective is:
 
 ```
 python -m nano_rl --methods grpo --losses clip snis --out runs/snis.json
+```
+
+Off-policy RLOO is the third loss on the same budget:
+
+```
+python -m nano_rl --methods grpo --losses clip snis rloo --out runs/rloo.json
 ```

@@ -4,8 +4,9 @@ The clipped family keeps a group advantage and changes how the ratio enters
 the update. With one answer token, GSPO's sequence ratio is the token ratio,
 so it matches the symmetric clip.
 
-snis is the other object. It differentiates the self-normalized group reward
-minus a squared log-ratio penalty, and it does not take a precomputed advantage.
+snis differentiates the self-normalized group reward minus a squared log-ratio
+penalty. rloo is off-policy leave-one-out: Kool et al. RLOO with an importance
+weight. Neither takes a precomputed advantage.
 """
 
 from __future__ import annotations
@@ -147,6 +148,54 @@ def snis_loss(
     return -objective, ratio
 
 
+def loo_coefficients(rho: torch.Tensor) -> torch.Tensor:
+    """c_i = (1 + ρ_i − mean of the other ratios) / G.
+
+    These sum to 1 on every group of size G ≥ 2, as an identity in ρ, not
+    only in expectation. T = Σ c_i r_i therefore moves by c when every reward
+    moves by c, and that constant does not enter ∂T/∂ log π.
+    """
+    group = rho.shape[-1]
+    if group < 2:
+        raise ValueError("leave-one-out needs a group of at least 2")
+    others = (rho.sum(dim=-1, keepdim=True) - rho) / (group - 1)
+    return (1 + rho - others) / group
+
+
+def loo_estimate(rho: torch.Tensor, reward: torch.Tensor) -> torch.Tensor:
+    """Unbiased group estimate of J(π) = E_π[r].
+
+    T = Σ c_i r_i, with the coefficients above and ρ_i = π(a_i) / μ(a_i).
+    For G ≥ 2 i.i.d. draws from μ the expectation of T is J(π), at whatever
+    μ produced the group. Self-normalized Ĵ estimates the same J and is biased
+    at finite G.
+    """
+    return (loo_coefficients(rho) * reward).sum(dim=-1, keepdim=True)
+
+
+def rloo_loss(
+    actor_logp: torch.Tensor,
+    behavior_logp: torch.Tensor,
+    reward: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Off-policy leave-one-out. This is RLOO with an importance weight.
+
+    eps is unused; the ratio is not clipped. The scalar is the batch mean of
+    T, so the update ascends an unbiased estimate of E_π[r]. With
+    u_k = log π(a_k) and b_{−k} the mean of the other rewards,
+
+        ∂T/∂u_k = ρ_k (r_k − b_{−k}) / G.
+
+    At ρ = 1 that is this repo's RLOO advantage divided by G, and the gradient
+    matches −mean(ρ A) for A_i = r_i − mean of the others exactly, including
+    the G/(G−1) already inside that advantage.
+    """
+    del eps
+    rho = _ratio(actor_logp, behavior_logp)
+    return -loo_estimate(rho, reward).mean(), rho
+
+
 def gspo_loss(
     actor_logp: torch.Tensor,
     behavior_logp: torch.Tensor,
@@ -164,4 +213,5 @@ LOSSES = {
     "dapo": dapo_loss,
     "gspo": gspo_loss,
     "snis": snis_loss,
+    "rloo": rloo_loss,
 }

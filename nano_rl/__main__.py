@@ -20,15 +20,21 @@ def chance_accuracy(task: Addition) -> float:
 
 
 def jobs(args: argparse.Namespace) -> list[tuple[str, str]]:
-    """Pairs of (advantage, loss). SNIS builds its own baseline, so it runs once."""
+    """Pairs of (advantage, loss).
+
+    SNIS and off-policy RLOO build their own baseline from the rewards, so
+    each of those losses runs once instead of once per advantage.
+    """
+    reward_losses = {"snis", "rloo"}
     pairs = [
         (method, loss_name)
         for method in args.methods
         for loss_name in args.losses
-        if loss_name != "snis"
+        if loss_name not in reward_losses
     ]
-    if "snis" in args.losses:
-        pairs.append(("snis", "snis"))
+    for loss_name in args.losses:
+        if loss_name in reward_losses:
+            pairs.append((loss_name, loss_name))
     return pairs
 
 
@@ -62,6 +68,7 @@ def sweep(args: argparse.Namespace) -> dict:
                 tail = result["train_accuracy"][-10:]
                 held = result["accuracy"][-10:]
                 align = result["j_align"]
+                gap = result["j_gap"]
                 negative = sum(value < -1e-8 for value in align)
                 print(
                     f"{method:7} {loss_name:5} lag={lag} seed={seed}  "
@@ -71,6 +78,7 @@ def sweep(args: argparse.Namespace) -> dict:
                     f"clip={sum(result['clip_frac'])/len(result['clip_frac']):.3f}  "
                     f"align={sum(align)/len(align):.4f}  "
                     f"neg={negative}/{len(align)}  "
+                    f"gap={sum(gap)/len(gap):.4f}  "
                     f"ms={1000*sum(result['step_seconds'])/len(result['step_seconds']):.1f}",
                     flush=True,
                 )
