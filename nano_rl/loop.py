@@ -9,12 +9,15 @@ import torch
 from torch import nn
 
 from nano_rl.advantage import METHODS
-from nano_rl.loss import LOSSES, clip_loss, snis_objective
+from nano_rl.loss import LOSSES, clip_loss, group_snis, loo_estimate, snis_objective
 from nano_rl.model import Policy
 from nano_rl.task import VOCAB, Addition, digit_log_softmax
 
 # The first sweep called this name. It is the symmetric clip.
 clipped_surrogate = clip_loss
+
+# These losses read rewards and build the baseline themselves.
+REWARD_LOSSES = frozenset({"snis", "rloo"})
 
 
 def stale_index(n_saved: int, lag: int) -> int:
@@ -106,11 +109,13 @@ def run(
 ) -> dict:
     if loss not in LOSSES:
         raise ValueError(f"unknown loss {loss}")
-    if loss != "snis" and method not in METHODS:
+    if loss not in REWARD_LOSSES and method not in METHODS:
         raise ValueError(f"unknown method {method}")
-    advantage_fn: Callable[[torch.Tensor], torch.Tensor] | None = None if loss == "snis" else METHODS[method]
+    advantage_fn: Callable[[torch.Tensor], torch.Tensor] | None = (
+        None if loss in REWARD_LOSSES else METHODS[method]
+    )
     loss_fn = LOSSES[loss]
-    reported_method = "snis" if loss == "snis" else method
+    reported_method = loss if loss in REWARD_LOSSES else method
     task = task or Addition()
     torch.manual_seed(seed)
     dev = torch.device(device)
@@ -133,6 +138,7 @@ def run(
     kl: list[float] = []
     loaded: list[int] = []
     j_align: list[float] = []
+    j_gap: list[float] = []
 
     for _ in range(steps):
         started = time.perf_counter()
@@ -142,11 +148,14 @@ def run(
         samples, behavior = sample_group(rollout, prompts, group, sample_rng)
         rewards = task.reward(answers, samples)
         logp = actor_logp(actor, prompts, samples)
-        if loss == "snis":
+        if loss in REWARD_LOSSES:
             loss_value, ratio = loss_fn(logp, behavior, rewards, eps)
-            # The applied step maximizes this same scalar, so the alignment
-            # below is the squared norm of its gradient.
-            objective = -loss_value
+            if loss == "snis":
+                # The applied step maximizes this same scalar, so the alignment
+                # below is the squared norm of its gradient.
+                objective = -loss_value
+            else:
+                objective, _ = snis_objective(logp, behavior, rewards)
         else:
             assert advantage_fn is not None
             advantage = advantage_fn(rewards).detach()
@@ -167,6 +176,11 @@ def run(
         with torch.no_grad():
             outside = (ratio - 1.0).abs() > eps
             step_kl = float((behavior - logp).mean())
+            # Ĵ and T estimate the same group J(π). |Ĵ − T| is the finite-G
+            # gap of the self-normalized reward relative to the unbiased
+            # leave-one-out estimate, on this group.
+            j_hat, rho_hat = group_snis(logp, behavior, rewards)
+            gap = float((j_hat - loo_estimate(rho_hat, rewards)).abs().mean())
         accuracy.append(exact_match(actor, eval_prompts, eval_answers))
         train_accuracy.append(exact_match(actor, train_prompts, train_answers))
         behavior_reward.append(float(rewards.mean()))
@@ -175,6 +189,7 @@ def run(
         kl.append(step_kl)
         loaded.append(version)
         j_align.append(align)
+        j_gap.append(gap)
 
     return {
         "method": reported_method,
@@ -188,5 +203,6 @@ def run(
         "clip_frac": clip_frac,
         "kl": kl,
         "j_align": j_align,
+        "j_gap": j_gap,
         "loaded_version": loaded,
     }
